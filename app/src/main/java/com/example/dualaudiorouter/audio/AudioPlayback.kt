@@ -13,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -52,7 +53,7 @@ class AudioPlayback {
             track.play()
             audioTrack = track
             active.set(true)
-            mainHandler.post { onRoutedDeviceChanged(track.routedDevice) }
+            mainHandler.post { if (audioTrack === track) onRoutedDeviceChanged(track.routedDevice) }
             true
         } catch (t: Throwable) {
             releaseTrack(track)
@@ -107,7 +108,7 @@ class AudioPlayback {
 
         audioTrack = track
         active.set(true)
-        mainHandler.post { onRoutedDeviceChanged(track.routedDevice) }
+        mainHandler.post { if (audioTrack === track) onRoutedDeviceChanged(track.routedDevice) }
 
         playbackJob = scope.launch(Dispatchers.IO) {
             try {
@@ -116,16 +117,22 @@ class AudioPlayback {
                 while (isActive && active.get() && offset < samples.size) {
                     val count = (samples.size - offset).coerceAtMost(chunkSize)
                     val written = track.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
-                    if (written < 0) {
+                    if (written <= 0) {
                         onError("AudioTrack.write() error code $written")
                         break
                     }
                     offset += written
                 }
+                // Writes enqueue PCM; wait for the last frame before releasing the track.
+                while (isActive && active.get() && track.playbackHeadPosition.toLong() < offset) {
+                    delay(10)
+                }
             } finally {
                 mainHandler.post {
-                    onRoutedDeviceChanged(track.routedDevice)
-                    onCompleted()
+                    if (audioTrack === track && active.get()) {
+                        onRoutedDeviceChanged(track.routedDevice)
+                        onCompleted()
+                    }
                 }
             }
         }
@@ -149,6 +156,7 @@ class AudioPlayback {
 
     fun stop() {
         active.set(false)
+        try { audioTrack?.pause(); audioTrack?.flush() } catch (_: Exception) { }
         val job = playbackJob
         playbackJob = null
         if (job != null) {
@@ -235,7 +243,7 @@ class AudioPlayback {
         track.setVolume(volume.coerceIn(0f, 1f))
 
         val listener = AudioRouting.OnRoutingChangedListener { router ->
-            onRoutedDeviceChanged(router.routedDevice)
+            if (audioTrack === router) onRoutedDeviceChanged(router.routedDevice)
         }
         routingListener = listener
         track.addOnRoutingChangedListener(listener, mainHandler)

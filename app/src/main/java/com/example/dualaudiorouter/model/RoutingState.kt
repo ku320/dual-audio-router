@@ -56,6 +56,7 @@ data class RoutingState(
     val statusMessage: String = "Select input and output devices, then tap Apply Route.",
     val failureMessage: String? = null,
     val testMode: AudioTestMode = AudioTestMode.OFF,
+    val isProbing: Boolean = false,
     val isRecording: Boolean = false,
     val isPlayingBack: Boolean = false,
     val hasRecordedClip: Boolean = false,

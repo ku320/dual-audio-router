@@ -3,6 +3,8 @@ package com.example.dualaudiorouter
 import android.Manifest
 import android.content.Intent
 import android.os.Bundle
+import android.os.Build
+import androidx.compose.runtime.LaunchedEffect
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,6 +38,17 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.RequestPermission()
             ) {
                 viewModel.refreshPermissionState()
+            }
+
+            val devicePermissions = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions()
+            ) { viewModel.refreshDevices() }
+            LaunchedEffect(Unit) {
+                val permissions = buildList {
+                    if (Build.VERSION.SDK_INT >= 31) add(Manifest.permission.BLUETOOTH_CONNECT)
+                    if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                if (permissions.isNotEmpty()) devicePermissions.launch(permissions.toTypedArray())
             }
 
             DualAudioRouterTheme(themePreference = uiState.preferences.themePreference) {

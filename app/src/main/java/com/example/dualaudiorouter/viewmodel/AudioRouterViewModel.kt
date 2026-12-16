@@ -7,8 +7,8 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.dualaudiorouter.audio.AudioDeviceManager
-import com.example.dualaudiorouter.audio.AudioRoutingEngine
+import com.example.dualaudiorouter.audio.AudioRuntime
+import com.example.dualaudiorouter.service.AudioRoutingService
 import com.example.dualaudiorouter.audio.DeviceDiscoverySnapshot
 import com.example.dualaudiorouter.data.PreferencesRepository
 import com.example.dualaudiorouter.data.UserPreferences
@@ -63,11 +63,11 @@ data class AudioRouterUiState(
 class AudioRouterViewModel(application: Application) : AndroidViewModel(application) {
 
     private val preferencesRepository = PreferencesRepository(application)
-    private val deviceManager = AudioDeviceManager(application)
-    private val routingEngine = AudioRoutingEngine(application, deviceManager, viewModelScope)
+    private val runtime = AudioRuntime.get(application)
+    private val deviceManager = runtime.devices
+    private val routingEngine = runtime.engine
 
     private val permissionGranted = MutableStateFlow(checkRecordPermission())
-    private var initialPreferencesApplied = false
 
     val uiState: StateFlow<AudioRouterUiState> = combine(
         deviceManager.snapshot,
@@ -91,6 +91,7 @@ class AudioRouterViewModel(application: Application) : AndroidViewModel(applicat
         deviceManager.start()
 
         viewModelScope.launch {
+            if (runtime.preferencesInitialized) return@launch
             val prefs = preferencesRepository.preferences.first()
             deviceManager.updateCustomNames(prefs.customDeviceNames)
             routingEngine.setMonitorVolume(prefs.monitorVolume)
@@ -108,7 +109,7 @@ class AudioRouterViewModel(application: Application) : AndroidViewModel(applicat
             } else {
                 routingEngine.syncAvailableDevices(deviceManager.snapshot.value)
             }
-            initialPreferencesApplied = true
+            runtime.preferencesInitialized = true
         }
 
         viewModelScope.launch {
@@ -117,13 +118,7 @@ class AudioRouterViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
-        viewModelScope.launch {
-            deviceManager.snapshot.collect { snapshot ->
-                if (initialPreferencesApplied) {
-                    routingEngine.syncAvailableDevices(snapshot)
-                }
-            }
-        }
+
     }
 
     fun refreshPermissionState() {
@@ -159,29 +154,29 @@ class AudioRouterViewModel(application: Application) : AndroidViewModel(applicat
 
     fun applyAndVerifyRoute() {
         refreshPermissionState()
-        routingEngine.applyAndVerifyRoute(permissionGranted.value)
+        AudioRoutingService.send(getApplication(), AudioRoutingService.APPLY)
     }
 
     fun startRecordTest() {
         refreshPermissionState()
-        routingEngine.startRecordTest(permissionGranted.value)
+        AudioRoutingService.send(getApplication(), AudioRoutingService.RECORD)
     }
 
     fun stopRecordingAndPlay() {
-        routingEngine.stopRecordingAndPlay()
+        AudioRoutingService.send(getApplication(), AudioRoutingService.FINISH_RECORD)
     }
 
     fun playRecordedClip() {
-        routingEngine.playRecordedClip()
+        AudioRoutingService.send(getApplication(), AudioRoutingService.PLAY)
     }
 
     fun startLiveMonitor() {
         refreshPermissionState()
-        routingEngine.startLiveMonitor(permissionGranted.value)
+        AudioRoutingService.send(getApplication(), AudioRoutingService.MONITOR)
     }
 
     fun stopAudioTest() {
-        routingEngine.stopAllAudio(restoreMode = true)
+        AudioRoutingService.send(getApplication(), AudioRoutingService.STOP)
     }
 
     fun setMonitorVolume(volume: Float) {
@@ -219,6 +214,9 @@ class AudioRouterViewModel(application: Application) : AndroidViewModel(applicat
         val d = state.discovery
         return buildString {
             appendLine("=== Dual Audio Router Diagnostics ===")
+            appendLine("Scope: this app only; route observations are not physical audio confirmation.")
+            appendLine("Record & playback observations are sequential, not proof of simultaneous routing.")
+            appendLine("Active: probe=${r.isProbing}, recording=${r.isRecording}, playback=${r.isPlayingBack}")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
             appendLine("Audio Mode: ${r.actualRoute.audioModeLabel} | BT SCO=${r.actualRoute.bluetoothScoActive} | Speakerphone=${r.actualRoute.speakerphoneOn}")
             appendLine("Sample Rate: ${r.actualRoute.sampleRateHz} Hz | InBuf=${r.actualRoute.inputBufferBytes} B | OutBuf=${r.actualRoute.outputBufferBytes} B")
@@ -262,7 +260,6 @@ class AudioRouterViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         super.onCleared()
-        routingEngine.release()
-        deviceManager.stop()
+        // The foreground service owns the active session, not this screen.
     }
 }

@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -92,10 +93,10 @@ class AudioRoutingEngine(
 
     private var savedMode: Int? = null
     private var savedSpeakerphone: Boolean? = null
-    private var savedCommDeviceId: Int? = null
     private var probeJob: Job? = null
 
     fun selectInputGroup(group: AudioDeviceGroup) {
+        stopAllAudio()
         val endpoint = group.resolveEndpoint(profileMode = _state.value.bluetoothProfileMode)
         _state.update { current ->
             current.copy(
@@ -113,6 +114,7 @@ class AudioRoutingEngine(
     }
 
     fun selectOutputGroup(group: AudioDeviceGroup) {
+        stopAllAudio()
         val endpoint = group.resolveEndpoint(profileMode = _state.value.bluetoothProfileMode)
         _state.update { current ->
             current.copy(
@@ -130,6 +132,7 @@ class AudioRoutingEngine(
     }
 
     fun selectSpecificEndpoint(endpoint: AudioEndpoint) {
+        stopAllAudio()
         _state.update { current ->
             if (endpoint.direction == DeviceDirection.INPUT) {
                 current.copy(
@@ -153,6 +156,7 @@ class AudioRoutingEngine(
         inputGroups: List<AudioDeviceGroup>,
         outputGroups: List<AudioDeviceGroup>
     ) {
+        stopAllAudio()
         val current = _state.value
         val inGroup = inputGroups.firstOrNull { it.stableKey == current.selectedInputKey }
         val outGroup = outputGroups.firstOrNull { it.stableKey == current.selectedOutputKey }
@@ -211,7 +215,7 @@ class AudioRoutingEngine(
             )
         }
 
-        if ((inputDisconnected || outputDisconnected) && current.testMode != AudioTestMode.OFF) {
+        if ((inputDisconnected || outputDisconnected) && (current.testMode != AudioTestMode.OFF || current.isProbing)) {
             appendLog("Active device disconnected (${snapshot.lastEventMessage}); stopping audio test.")
             stopAllAudio(restoreMode = true)
             _state.update {
@@ -293,7 +297,7 @@ class AudioRoutingEngine(
             return
         }
 
-        probeJob?.cancel()
+        stopAllAudio()
 
         // If an audio test is already running, re-apply configuration directly
         if (current.testMode == AudioTestMode.LIVE_MONITOR) {
@@ -303,6 +307,8 @@ class AudioRoutingEngine(
 
         _state.update {
             it.copy(
+                isProbing = true,
+                actualRoute = ActualRouteInfo(),
                 verificationStatus = RouteVerificationStatus.APPLYING,
                 failureMessage = null,
                 statusMessage = "Applying ${reqIn.friendlyName} -> ${reqOut.friendlyName}..."
@@ -314,63 +320,73 @@ class AudioRoutingEngine(
         appendLog("Applied ${profile.reason}: mode=${audioManager.mode}, reqIn=${reqIn.id}, reqOut=${reqOut.id}")
 
         probeJob = scope.launch {
-            var latestActualIn: AudioDeviceInfo? = null
-            var latestActualOut: AudioDeviceInfo? = null
+            try {
+                var latestActualIn: AudioDeviceInfo? = null
+                var latestActualOut: AudioDeviceInfo? = null
 
-            val trackOk = playback.startLiveStream(
-                sampleRateHz = 48000,
-                preferredDevice = outputInfo,
-                useCommunicationUsage = profile.useCommunicationUsage,
-                initialVolume = 0f,
-                onRoutedDeviceChanged = { dev -> latestActualOut = dev },
-                onError = { err -> appendLog("Output probe note: $err") }
-            )
+                val trackOk = playback.startLiveStream(
+                    sampleRateHz = 48000,
+                    preferredDevice = outputInfo,
+                    useCommunicationUsage = profile.useCommunicationUsage,
+                    initialVolume = 0f,
+                    onRoutedDeviceChanged = { dev -> latestActualOut = dev },
+                    onError = { err -> appendLog("Output probe note: $err") }
+                )
 
-            // Write a brief silent frame so Android activates the output audio path and computes routedDevice
-            if (trackOk) {
-                playback.writeLiveFrame(ShortArray(1024), 1024)
-            }
-
-            val recordOk = recorder.start(
-                scope = scope,
-                preferredDevice = inputInfo,
-                audioSource = profile.audioSource,
-                recordToBuffer = false,
-                onRoutedDeviceChanged = { dev -> latestActualIn = dev },
-                onLevelUpdate = { },
-                onAudioFrame = null,
-                onError = { err -> appendLog("Input probe note: $err") }
-            )
-
-            delay(350)
-
-            val resolvedInInfo = recorder.currentRoutedDevice() ?: latestActualIn
-            val resolvedOutInfo = playback.currentRoutedDevice() ?: latestActualOut
-
-            val actualInEndpoint = deviceManager.mapAndroidDevice(resolvedInInfo, DeviceDirection.INPUT)
-            val actualOutEndpoint = deviceManager.mapAndroidDevice(resolvedOutInfo, DeviceDirection.OUTPUT)
-
-            recorder.stop()
-            playback.stop()
-
-            if (!recordOk && !trackOk) {
-                _state.update {
-                    it.copy(
-                        verificationStatus = RouteVerificationStatus.FAILED,
-                        failureMessage = "Could not start verification streams on this device.",
-                        statusMessage = "Verification failed."
-                    )
+                // Write a brief silent frame so Android activates the output audio path and computes routedDevice
+                if (trackOk) {
+                    playback.writeLiveFrame(ShortArray(1024), 1024)
                 }
-                return@launch
-            }
 
-            updateVerificationState(
-                reqIn = reqIn,
-                reqOut = reqOut,
-                actualIn = actualInEndpoint,
-                actualOut = actualOutEndpoint,
-                sampleRateHz = recorder.activeSampleRateHz
-            )
+                val recordOk = recorder.start(
+                    scope = scope,
+                    preferredDevice = inputInfo,
+                    audioSource = profile.audioSource,
+                    recordToBuffer = false,
+                    onRoutedDeviceChanged = { dev -> latestActualIn = dev },
+                    onLevelUpdate = { },
+                    onAudioFrame = null,
+                    onError = { err -> appendLog("Input probe note: $err") }
+                )
+
+                delay(350)
+
+                val resolvedInInfo = recorder.currentRoutedDevice() ?: latestActualIn
+                val resolvedOutInfo = playback.currentRoutedDevice() ?: latestActualOut
+
+                val actualInEndpoint = deviceManager.mapAndroidDevice(resolvedInInfo, DeviceDirection.INPUT)
+                val actualOutEndpoint = deviceManager.mapAndroidDevice(resolvedOutInfo, DeviceDirection.OUTPUT)
+
+                recorder.stop()
+                playback.stop()
+
+                if (!recordOk && !trackOk) {
+                    _state.update {
+                        it.copy(
+                            verificationStatus = RouteVerificationStatus.FAILED,
+                            failureMessage = "Could not start verification streams on this device.",
+                            statusMessage = "Verification failed."
+                        )
+                    }
+                    return@launch
+                }
+
+                updateVerificationState(
+                    reqIn = reqIn,
+                    reqOut = reqOut,
+                    actualIn = actualInEndpoint,
+                    actualOut = actualOutEndpoint,
+                    sampleRateHz = recorder.activeSampleRateHz
+                )
+            } finally {
+                // Cancellation cleanup belongs to stopAllAudio; do not stop a newer session.
+                if (isActive) {
+                    playback.stop()
+                    recorder.stop()
+                    restoreAudioConfiguration()
+                    _state.update { it.copy(isProbing = false) }
+                }
+            }
         }
     }
 
@@ -403,12 +419,17 @@ class AudioRoutingEngine(
 
         val inputInfo = deviceManager.findInputDeviceInfo(reqIn.id)
         val outputInfo = deviceManager.findOutputDeviceInfo(reqOut.id)
+        if (inputInfo == null || outputInfo == null) {
+            reportSessionFailure("Selected endpoint disconnected. Refresh and select devices again.")
+            return
+        }
         val profile = AudioProfilePolicy.resolve(reqIn, reqOut, current.bluetoothProfileMode)
         applyAudioManagerProfile(profile, outputInfo)
 
         _state.update {
             it.copy(
                 testMode = AudioTestMode.RECORD_AND_PLAYBACK,
+                actualRoute = ActualRouteInfo(),
                 isRecording = true,
                 isPlayingBack = false,
                 failureMessage = null,
@@ -453,8 +474,7 @@ class AudioRoutingEngine(
                 }
             },
             onError = { err ->
-                appendLog("Recorder error: $err")
-                _state.update { it.copy(failureMessage = err) }
+                if (err.contains("setPreferredDevice")) appendLog(err) else scope.launch { reportSessionFailure("Recorder error: $err") }
             }
         )
 
@@ -521,6 +541,10 @@ class AudioRoutingEngine(
         }
 
         val outputInfo = deviceManager.findOutputDeviceInfo(reqOut.id)
+        if (outputInfo == null) {
+            reportSessionFailure("Selected endpoint disconnected. Refresh and select devices again.")
+            return
+        }
         val profile = AudioProfilePolicy.resolve(reqIn, reqOut, current.bluetoothProfileMode)
         applyAudioManagerProfile(profile, outputInfo)
 
@@ -532,7 +556,7 @@ class AudioRoutingEngine(
             )
         }
 
-        playback.playRecordedClip(
+        val started = playback.playRecordedClip(
             scope = scope,
             samples = samples,
             sampleRateHz = rate,
@@ -572,6 +596,7 @@ class AudioRoutingEngine(
                 }
             }
         )
+        if (!started) reportSessionFailure("Recorded clip playback could not start.")
     }
 
     fun startLiveMonitor(hasRecordPermission: Boolean) {
@@ -603,6 +628,10 @@ class AudioRoutingEngine(
 
         val inputInfo = deviceManager.findInputDeviceInfo(reqIn.id)
         val outputInfo = deviceManager.findOutputDeviceInfo(reqOut.id)
+        if (inputInfo == null || outputInfo == null) {
+            reportSessionFailure("Selected endpoint disconnected. Refresh and select devices again.")
+            return
+        }
         val profile = AudioProfilePolicy.resolve(reqIn, reqOut, current.bluetoothProfileMode)
         applyAudioManagerProfile(profile, outputInfo)
 
@@ -612,6 +641,7 @@ class AudioRoutingEngine(
             it.copy(
                 monitorVolume = safeInitialVolume,
                 testMode = AudioTestMode.LIVE_MONITOR,
+                actualRoute = ActualRouteInfo(),
                 isRecording = true,
                 isPlayingBack = true,
                 failureMessage = null,
@@ -648,8 +678,7 @@ class AudioRoutingEngine(
                 playback.writeLiveFrame(frame, count)
             },
             onError = { err ->
-                appendLog("Live monitor input error: $err")
-                _state.update { it.copy(failureMessage = err) }
+                if (err.contains("setPreferredDevice")) appendLog(err) else scope.launch { reportSessionFailure("Live monitor input error: $err") }
             }
         )
 
@@ -675,8 +704,7 @@ class AudioRoutingEngine(
                 )
             },
             onError = { err ->
-                appendLog("Live monitor output error: $err")
-                _state.update { it.copy(failureMessage = err) }
+                if (err.contains("setPreferredDevice")) appendLog(err) else scope.launch { reportSessionFailure("Live monitor output error: $err") }
             }
         )
 
@@ -691,14 +719,15 @@ class AudioRoutingEngine(
     fun stopAllAudio(restoreMode: Boolean = true) {
         probeJob?.cancel()
         probeJob = null
-        recorder.stop()
         playback.stop()
+        recorder.stop()
         if (restoreMode) {
             restoreAudioConfiguration()
         }
         _state.update {
             it.copy(
                 testMode = AudioTestMode.OFF,
+                isProbing = false,
                 isRecording = false,
                 isPlayingBack = false,
                 micAmplitude = 0f,
@@ -710,6 +739,12 @@ class AudioRoutingEngine(
                 }
             )
         }
+    }
+
+    fun reportSessionFailure(message: String) {
+        stopAllAudio()
+        appendLog(message)
+        _state.update { it.copy(verificationStatus = RouteVerificationStatus.FAILED, failureMessage = message, statusMessage = message) }
     }
 
     fun release() {
@@ -767,9 +802,6 @@ class AudioRoutingEngine(
             savedMode = audioManager.mode
             @Suppress("DEPRECATION")
             savedSpeakerphone = audioManager.isSpeakerphoneOn
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                savedCommDeviceId = audioManager.communicationDevice?.id
-            }
         }
 
         try {
@@ -807,12 +839,8 @@ class AudioRoutingEngine(
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
-                val prevId = savedCommDeviceId
-                if (prevId != null) {
-                    deviceManager.findOutputDeviceInfo(prevId)?.let {
-                        audioManager.setCommunicationDevice(it)
-                    }
-                }
+                // Removing our request lets Android restore policy/other clients.
+                // communicationDevice is an effective device, not proof of our ownership.
             } else {
                 @Suppress("DEPRECATION")
                 run {
@@ -828,11 +856,11 @@ class AudioRoutingEngine(
         } finally {
             savedMode = null
             savedSpeakerphone = null
-            savedCommDeviceId = null
         }
     }
 
     private fun appendLog(line: String) {
+        android.util.Log.i("DualAudioRouter", line)
         val stamp = timeFormat.format(Date())
         val entry = "[$stamp] $line"
         _state.update { current ->

@@ -118,7 +118,7 @@ class AudioRecorder {
         }
 
         val listener = AudioRouting.OnRoutingChangedListener { router ->
-            onRoutedDeviceChanged(router.routedDevice)
+            if (audioRecord === router) onRoutedDeviceChanged(router.routedDevice)
         }
         record.addOnRoutingChangedListener(listener, mainHandler)
 
@@ -143,7 +143,7 @@ class AudioRecorder {
 
         // Query initial routed device after startRecording()
         mainHandler.post {
-            onRoutedDeviceChanged(record.routedDevice)
+            if (audioRecord === record) onRoutedDeviceChanged(record.routedDevice)
         }
 
         captureJob = scope.launch(Dispatchers.IO) {
@@ -195,6 +195,7 @@ class AudioRecorder {
 
     fun stop() {
         running.set(false)
+        try { audioRecord?.stop() } catch (_: Exception) { }
         val job = captureJob
         captureJob = null
         if (job != null) {
